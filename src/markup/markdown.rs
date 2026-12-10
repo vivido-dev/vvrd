@@ -4,6 +4,7 @@
 //! block indices, unit ranges, and semantic geometry; page bitmaps are allocated lazily.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io::Cursor,
     ops::Range,
@@ -463,9 +464,8 @@ impl MarkupDocument {
                     });
                 }
             }
-            if search_term.is_some_and(|term| contains_case_insensitive(&block.text, term)) {
-                let occurrences =
-                    count_matches(&block.text, search_term.unwrap_or_default()).max(1);
+            if let Some(term) = search_term {
+                let occurrences = count_matches(&item_text(block, &item.units), term);
                 highlights.extend((0..occurrences).map(|_| crate::compositor::HighlightRect {
                     x0: x,
                     y0: item.y,
@@ -488,14 +488,14 @@ impl MarkupDocument {
         renderer: &mut TextRenderer,
     ) -> Vec<(String, crate::compositor::HighlightRect)> {
         let mut result = Vec::new();
-        if block.links.is_empty() {
+        if block.links.is_empty() && !matches!(block.kind, BlockKind::Table(_)) {
             return result;
         }
         let mut collect = |lines: &[Vec<InlineSpan>], opts: TextBlockOptions, x: u32, y: u32| {
-            let inline = joined_inline_lines(lines);
-            if !inline.iter().any(|span| span.href.is_some()) {
+            if !lines.iter().flatten().any(|span| span.href.is_some()) {
                 return;
             }
+            let inline = joined_inline_lines(lines);
             let spans: Vec<_> = inline.iter().map(|span| span.span.clone()).collect();
             for (index, mut rect) in renderer.span_rects(&spans, &opts) {
                 if let Some(href) = inline.get(index).and_then(|span| span.href.as_ref()) {
@@ -525,12 +525,8 @@ impl MarkupDocument {
                 0,
             ),
             BlockKind::Table(table) => {
-                let mut rows = vec![0];
-                if table.rows.len() > 1 {
-                    rows.extend((units.start + 1)..(units.end + 1).min(table.rows.len()));
-                }
                 let mut y = 1;
-                for row in rows {
+                for row in table_row_indices(table, units) {
                     let mut x = 1;
                     for (column, width) in table.widths.iter().copied().enumerate() {
                         if let Some(cell) = table.rows[row].get(column) {
@@ -937,24 +933,9 @@ impl MarkdownParser<'_> {
             .iter()
             .map(|row| table_row_height(row, &widths))
             .collect();
-        let text = rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|cell| inline_plain_text(cell))
-                    .collect::<Vec<_>>()
-                    .join("\t")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let links = rows
-            .iter()
-            .flat_map(|row| row.iter())
-            .flat_map(|cell| inline_links(cell))
-            .collect();
         self.blocks.push(Block {
-            text,
-            links,
+            text: String::new(),
+            links: Vec::new(),
             heading: None,
             kind: BlockKind::Table(TableBlock {
                 rows,
@@ -1256,44 +1237,36 @@ fn paginate(
         text: String::new(),
         links: Vec::new(),
     }];
+    let page_bottom = geometry.height - geometry.margin;
+    let page_height = geometry.content_height();
     let mut y = geometry.margin;
     for (block_index, block) in blocks.iter().enumerate() {
         let units = block_unit_count(block).max(1);
         let full_height = block_height(block, 0..units, theme, text, geometry);
-        let remaining = geometry
-            .height
-            .saturating_sub(geometry.margin)
-            .saturating_sub(y);
-        let keep_with_next = block.heading.is_some()
-            && blocks.get(block_index + 1).is_some_and(|next| {
-                let next_units = block_unit_count(next).max(1);
-                full_height
-                    .saturating_add(BLOCK_GAP)
-                    .saturating_add(block_height(next, 0..next_units, theme, text, geometry))
-                    <= geometry.content_height()
-            });
-        if keep_with_next
-            && blocks.get(block_index + 1).is_some_and(|next| {
-                let next_units = block_unit_count(next).max(1);
-                full_height
-                    .saturating_add(BLOCK_GAP)
-                    .saturating_add(block_height(next, 0..next_units, theme, text, geometry))
-                    > remaining
-            })
+        if block.heading.is_some()
+            && let Some(next) = blocks.get(block_index + 1)
             && !pages.last().unwrap().items.is_empty()
         {
-            push_page(&mut pages)?;
-            y = geometry.margin;
+            let next_units = if matches!(next.kind, BlockKind::Table(_)) {
+                // Keep the heading with the table header and first row.
+                1
+            } else {
+                block_unit_count(next).max(1)
+            };
+            let combined_height = full_height
+                .saturating_add(BLOCK_GAP)
+                .saturating_add(block_height(next, 0..next_units, theme, text, geometry));
+            if combined_height <= page_height && combined_height > page_bottom.saturating_sub(y) {
+                push_page(&mut pages)?;
+                y = geometry.margin;
+            }
         }
 
-        if full_height <= geometry.content_height() {
-            if full_height
-                > geometry
-                    .height
-                    .saturating_sub(geometry.margin)
-                    .saturating_sub(y)
-                && !pages.last().unwrap().items.is_empty()
-            {
+        let remaining = page_bottom.saturating_sub(y);
+        if full_height <= remaining
+            || (full_height <= page_height && !matches!(block.kind, BlockKind::Table(_)))
+        {
+            if full_height > remaining && !pages.last().unwrap().items.is_empty() {
                 push_page(&mut pages)?;
                 y = geometry.margin;
             }
@@ -1304,20 +1277,14 @@ fn paginate(
 
         let mut start = 0usize;
         while start < units {
-            if geometry
-                .height
-                .saturating_sub(geometry.margin)
-                .saturating_sub(y)
-                < minimum_unit_height(block, theme, text, geometry)
+            let first_height = block_height(block, start..start + 1, theme, text, geometry);
+            if page_bottom.saturating_sub(y) < first_height.min(page_height)
                 && !pages.last().unwrap().items.is_empty()
             {
                 push_page(&mut pages)?;
                 y = geometry.margin;
             }
-            let available = geometry
-                .height
-                .saturating_sub(geometry.margin)
-                .saturating_sub(y);
+            let available = page_bottom.saturating_sub(y);
             let mut end = start + 1;
             while end <= units
                 && block_height(block, start..end, theme, text, geometry) <= available
@@ -1325,8 +1292,7 @@ fn paginate(
                 end += 1;
             }
             let end = end.saturating_sub(1).max(start + 1).min(units);
-            let height = block_height(block, start..end, theme, text, geometry)
-                .min(geometry.content_height());
+            let height = block_height(block, start..end, theme, text, geometry).min(page_height);
             place_item(&mut pages, block_index, start..end, y, height);
             start = end;
             y = y.saturating_add(height).saturating_add(BLOCK_GAP);
@@ -1395,20 +1361,11 @@ fn block_height(
             theme,
             geometry,
         ),
-        BlockKind::Table(table) => table_fragment_height(table, units, geometry),
+        BlockKind::Table(table) => table_fragment_height(table, &units),
         BlockKind::Visual(visual) => visual.render_height.saturating_add(18),
         BlockKind::Rule => 32,
         BlockKind::Blank => 1,
     }
-}
-
-fn minimum_unit_height(
-    block: &Block,
-    theme: &RenderTheme,
-    text: &mut TextRenderer,
-    geometry: PageGeometry,
-) -> u32 {
-    block_height(block, 0..1, theme, text, geometry).min(geometry.content_height())
 }
 
 fn text_options(
@@ -1544,29 +1501,18 @@ fn table_row_height(row: &[Vec<InlineSpan>], widths: &[u32]) -> u32 {
         .unwrap_or(50)
 }
 
-fn table_fragment_height(
-    table: &TableBlock,
-    body_units: Range<usize>,
-    geometry: PageGeometry,
-) -> u32 {
-    let header = table.row_heights.first().copied().unwrap_or(1);
-    let body_start = if table.rows.len() > 1 {
-        body_units.start + 1
-    } else {
-        0
-    };
-    let body_end = if table.rows.len() > 1 {
-        (body_units.end + 1).min(table.rows.len())
-    } else {
-        1
-    };
-    let body = table.row_heights[body_start..body_end]
-        .iter()
-        .fold(0u32, |sum, height| sum.saturating_add(*height + 1));
-    header
-        .saturating_add(body)
-        .saturating_add(3)
-        .min(geometry.content_height())
+fn table_row_indices(table: &TableBlock, body_units: &Range<usize>) -> impl Iterator<Item = usize> {
+    // Row zero is the repeated header. Body units are indexed from the first body row.
+    std::iter::once(0).chain(body_units.start + 1..(body_units.end + 1).min(table.rows.len()))
+}
+
+fn table_fragment_height(table: &TableBlock, body_units: &Range<usize>) -> u32 {
+    // Count the top border, bottom padding, and one separator after each row.
+    table_row_indices(table, body_units).fold(2u32, |height, row| {
+        height
+            .saturating_add(table.row_heights[row])
+            .saturating_add(1)
+    })
 }
 
 fn render_table(
@@ -1576,22 +1522,18 @@ fn render_table(
     theme: &RenderTheme,
     geometry: PageGeometry,
 ) -> Result<RgbaImage> {
-    let mut row_indices = vec![0usize];
-    if table.rows.len() > 1 {
-        row_indices.extend((body_units.start + 1)..(body_units.end + 1).min(table.rows.len()));
-    }
-    let height = table_fragment_height(table, body_units, geometry);
+    let height = table_fragment_height(table, &body_units).min(geometry.content_height());
     let table_width = table.widths.iter().sum::<u32>() + table.widths.len() as u32 + 1;
     let mut canvas = Canvas::new(geometry.content_width(), height, theme.background);
     canvas.stroke_rect(0, 0, table_width, height, theme.border);
     let mut y = 1i32;
-    for (visible_row, row_index) in row_indices.into_iter().enumerate() {
+    for row_index in table_row_indices(table, &body_units) {
         let row = &table.rows[row_index];
         let row_height = table.row_heights[row_index];
         let mut x = 1i32;
         for (column, width) in table.widths.iter().copied().enumerate() {
             let _alignment = table.alignments.get(column);
-            let background = if visible_row == 0 {
+            let background = if row_index == 0 {
                 theme.table_header_bg
             } else {
                 theme.background
@@ -1978,6 +1920,27 @@ fn mermaid_semantics(svg: &str) -> (String, Vec<OwnedLink>) {
     (labels.join("\n"), links)
 }
 
+fn item_text<'a>(block: &'a Block, units: &Range<usize>) -> Cow<'a, str> {
+    let BlockKind::Table(table) = &block.kind else {
+        return Cow::Borrowed(&block.text);
+    };
+    let mut text = String::new();
+    for row in table_row_indices(table, units) {
+        if row != 0 {
+            text.push('\n');
+        }
+        for (column, cell) in table.rows[row].iter().enumerate() {
+            if column != 0 {
+                text.push('\t');
+            }
+            for span in cell {
+                text.push_str(&span.span.text);
+            }
+        }
+    }
+    Cow::Owned(text)
+}
+
 fn populate_page_semantics(
     pages: &mut [PlannedPage],
     blocks: &[Block],
@@ -1990,13 +1953,23 @@ fn populate_page_semantics(
         let mut seen = HashSet::new();
         for item in &page.items {
             let block = &blocks[item.block];
-            if !block.text.is_empty() {
-                text.push(block.text.clone());
+            let fragment_text = item_text(block, &item.units);
+            if !fragment_text.is_empty() {
+                text.push(fragment_text);
             }
-            for link in block.links.iter().chain(match &block.kind {
-                BlockKind::Visual(visual) => visual.links.iter(),
-                _ => [].iter(),
-            }) {
+            let table_links;
+            let extra_links: &[OwnedLink] = match &block.kind {
+                BlockKind::Table(table) => {
+                    table_links = table_row_indices(table, &item.units)
+                        .flat_map(|row| &table.rows[row])
+                        .flat_map(|cell| inline_links(cell))
+                        .collect::<Vec<_>>();
+                    &table_links
+                }
+                BlockKind::Visual(visual) => &visual.links,
+                _ => &[],
+            };
+            for link in block.links.iter().chain(extra_links) {
                 let page_target = link
                     .href
                     .strip_prefix('#')
@@ -2074,10 +2047,6 @@ fn count_matches(haystack: &str, needle: &str) -> usize {
         .to_lowercase()
         .match_indices(&needle.to_lowercase())
         .count()
-}
-
-fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
-    !needle.is_empty() && haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
 fn prose_char_budget(geometry: PageGeometry) -> usize {
@@ -2471,6 +2440,72 @@ mod tests {
         let document = document(&source);
         assert!(document.page_count() > 1);
         assert!(document.page_count() < MAX_PAGES);
+    }
+
+    #[test]
+    fn long_table_repeats_header_and_keeps_rows_and_links_on_their_pages() {
+        let rows: String = (0..95)
+            .map(|row| format!("| [row-{row:03}](https://example.com/{row}) | value |\n"))
+            .collect();
+        let document = document(&format!(
+            "| [Header](https://example.com/header) | Value |\n| --- | --- |\n{rows}"
+        ));
+        assert_eq!(document.page_count(), 3);
+
+        let mut next_row = 0;
+        for (index, page) in document.pages.iter().enumerate() {
+            let [item] = page.items.as_slice() else {
+                panic!("expected one table fragment on page {index}");
+            };
+            assert_eq!(item.units.start, next_row);
+            assert!(item.y + item.height <= document.geometry.height - document.geometry.margin);
+            let text = document.page_text(index);
+            assert!(text.starts_with("Header\tValue\n"));
+            assert_eq!(
+                text.lines().skip(1).collect::<Vec<_>>(),
+                item.units
+                    .clone()
+                    .map(|row| format!("row-{row:03}\tvalue"))
+                    .collect::<Vec<_>>()
+            );
+            let links = document.page_links(index);
+            assert_eq!(links.len(), item.units.len() + 1);
+            assert_eq!(links[0].uri, "https://example.com/header");
+            assert_eq!(links[1].uri, format!("https://example.com/{next_row}"));
+            next_row = item.units.end;
+        }
+        assert_eq!(next_row, 95);
+        assert_eq!(document.search_counts("row-094"), [0, 0, 1]);
+
+        let last_page = document.render_page(2, Some("row-000")).unwrap();
+        assert!(last_page.highlights.is_empty());
+        for uri in ["https://example.com/header", "https://example.com/94"] {
+            assert!(last_page.links.iter().any(|link| link.target.uri == uri));
+        }
+    }
+
+    #[test]
+    fn table_that_fits_a_fresh_page_uses_space_after_preceding_text() {
+        let prefix = "paragraph\n\n".repeat(15);
+        let rows = "| body | value |\n".repeat(30);
+        let document = document(&format!(
+            "{prefix}## Section\n\n| Header | Value |\n| --- | --- |\n{rows}"
+        ));
+        assert_eq!(document.page_count(), 2);
+        assert_eq!(document.toc()[0].page, 0);
+        let first = document.pages[0].items.last().unwrap();
+        let second = &document.pages[1].items[0];
+        let BlockKind::Table(table) = &document.blocks[first.block].kind else {
+            panic!("expected the first table fragment after the preceding text");
+        };
+        assert_eq!(first.block, second.block);
+        assert_eq!(first.units.start, 0);
+        assert!(!first.units.is_empty());
+        assert_eq!(first.units.end, second.units.start);
+        assert_eq!(second.units.end, 30);
+        assert!(first.y > document.geometry.height / 2);
+        let unused = document.geometry.height - document.geometry.margin - first.y - first.height;
+        assert!(unused < table.row_heights[first.units.end + 1] + 1);
     }
 
     #[test]
