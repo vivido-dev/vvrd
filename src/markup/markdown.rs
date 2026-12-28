@@ -765,7 +765,7 @@ impl MarkdownParser<'_> {
                     });
                 }
             }
-            NodeValue::ThematicBreak => self.blocks.push(Block {
+            NodeValue::ThematicBreak(_) => self.blocks.push(Block {
                 kind: BlockKind::Rule,
                 text: String::new(),
                 links: Vec::new(),
@@ -786,7 +786,7 @@ impl MarkdownParser<'_> {
                     }),
                 });
             }
-            NodeValue::List(list) => self.parse_list(node, *list),
+            NodeValue::List(list) => self.parse_list(node, list),
             NodeValue::Table(table) => self.parse_table(node, &table.alignments),
             NodeValue::HtmlBlock(html) => {
                 if is_html_comment(&html.literal) {
@@ -868,7 +868,7 @@ impl MarkdownParser<'_> {
         Ok(())
     }
 
-    fn parse_list<'a>(&mut self, node: &'a AstNode<'a>, list: comrak::nodes::NodeList) {
+    fn parse_list<'a>(&mut self, node: &'a AstNode<'a>, list: &comrak::nodes::NodeList) {
         let mut ordinal = list.start.max(1);
         let mut lines = Vec::new();
         let mut text = String::new();
@@ -1041,19 +1041,19 @@ fn collect_inline_nodes<'a>(
                 },
                 href: href.map(str::to_owned),
             })),
-            NodeValue::Strong => {
+            NodeValue::Strong(_) => {
                 let mut next = current_style.clone();
                 next.bold = true;
                 collect_inline_nodes(child, &next, href, units);
                 None
             }
-            NodeValue::Emph => {
+            NodeValue::Emph(_) => {
                 let mut next = current_style.clone();
                 next.italic = true;
                 collect_inline_nodes(child, &next, href, units);
                 None
             }
-            NodeValue::Strikethrough => {
+            NodeValue::Strikethrough(_) => {
                 let mut next = current_style.clone();
                 next.strike = true;
                 collect_inline_nodes(child, &next, href, units);

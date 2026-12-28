@@ -6,9 +6,8 @@ use image::{Rgba, RgbaImage};
 use once_cell::sync::Lazy;
 use resvg::{
     tiny_skia::{Pixmap, Transform},
-    usvg::{Options, Tree},
+    usvg::{FontdbResolver, Options, Resolvers, Tree},
 };
-use std::sync::Arc;
 
 use crate::{
     markup::{
@@ -27,11 +26,14 @@ pub struct MermaidRenderOptions {
     pub zoom: f32,
 }
 
-static SVG_FONTDB: Lazy<Arc<Database>> = Lazy::new(|| {
-    let mut database = Database::new();
-    database.load_system_fonts();
-    fonts::load_bundled_fonts(&mut database);
-    Arc::new(database)
+/// Shared by every document; system and bundled fonts load when SVG text first needs one.
+static SVG_FONTS: Lazy<FontdbResolver> = Lazy::new(|| {
+    FontdbResolver::new(|| {
+        let mut database = Database::new();
+        database.load_system_fonts();
+        fonts::load_bundled_fonts(&mut database);
+        database
+    })
 });
 
 impl Default for MermaidRenderOptions {
@@ -61,6 +63,14 @@ pub fn render_mermaid_svg(source: &str) -> Result<String> {
         .map_err(|e| anyhow!("Mermaid render error: {e}"))
 }
 
+fn parse_svg(svg_text: &str) -> Result<Tree> {
+    let resolvers = Resolvers {
+        font: &*SVG_FONTS,
+        ..Resolvers::default()
+    };
+    Tree::from_str(svg_text, &Options::default(), &resolvers).context("failed to parse SVG")
+}
+
 pub fn rasterize_svg(svg_text: &str, background: Rgba<u8>) -> Result<RgbaImage> {
     rasterize_svg_with_zoom(svg_text, background, 1.0)
 }
@@ -70,12 +80,7 @@ pub fn rasterize_svg_with_zoom(
     background: Rgba<u8>,
     zoom: f32,
 ) -> Result<RgbaImage> {
-    let opt = Options {
-        fontdb: SVG_FONTDB.clone(),
-        ..Options::default()
-    };
-
-    let tree = Tree::from_str(svg_text, &opt).context("failed to parse SVG")?;
+    let tree = parse_svg(svg_text)?;
     let zoom = normalized_zoom(zoom);
     let size = tree.size();
     let width = (size.width() * zoom).ceil().max(1.0) as u32;
@@ -85,11 +90,7 @@ pub fn rasterize_svg_with_zoom(
 }
 
 pub fn svg_dimensions(svg_text: &str) -> Result<(u32, u32)> {
-    let options = Options {
-        fontdb: SVG_FONTDB.clone(),
-        ..Options::default()
-    };
-    let tree = Tree::from_str(svg_text, &options).context("failed to parse SVG")?;
+    let tree = parse_svg(svg_text)?;
     let size = tree.size();
     let width = size.width().ceil().max(1.0) as u32;
     let height = size.height().ceil().max(1.0) as u32;
@@ -105,11 +106,7 @@ pub fn rasterize_svg_to_fit(
     max_width: u32,
     max_height: u32,
 ) -> Result<RgbaImage> {
-    let options = Options {
-        fontdb: SVG_FONTDB.clone(),
-        ..Options::default()
-    };
-    let tree = Tree::from_str(svg_text, &options).context("failed to parse SVG")?;
+    let tree = parse_svg(svg_text)?;
     let size = tree.size();
     let scale = (max_width.max(1) as f32 / size.width())
         .min(max_height.max(1) as f32 / size.height())
@@ -317,6 +314,20 @@ mod tests {
         )
         .unwrap();
         assert!(svg.contains("<svg"));
+    }
+
+    #[test]
+    fn svg_text_is_drawn_with_the_bundled_fonts() {
+        for family in [fonts::PROSE_FONT_FAMILY, fonts::CODE_FONT_FAMILY] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><text x="4" y="32" font-family="{family}" font-size="32">H</text></svg>"#
+            );
+            let image = rasterize_svg(&svg, rgba(0, 0, 0, 0)).unwrap();
+            assert!(
+                image.pixels().any(|pixel| pixel[3] != 0),
+                "{family} text drew nothing"
+            );
+        }
     }
 
     #[test]
