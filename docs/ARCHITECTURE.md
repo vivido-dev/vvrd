@@ -45,7 +45,7 @@ The same binary works unchanged through `vvmux` and over `vvssh` (remote forward
 and scene nodes up to the outer presenter (Vivido), translating **pane-local** coordinates into the
 composed grid and clipping them to the pane. vvrd needs **no vvmux-specific code** — it always speaks
 the ordinary producer contract to whatever presenter set the endpoints. Because vvrd must run in
-`vvmux` (including a floating pane, where `vivi` already works), this is treated as a first-class
+`vvmux` (including a floating pane, where `vyu` already works), this is treated as a first-class
 target — see [§9](#9-running-inside-vvmux-nested-presenter).
 
 ---
@@ -76,7 +76,7 @@ by a thin Vivid presenter layer built on `vivid_sdk`.
 ### D1 — Build on `vivid_sdk`, not raw `vivid_protocol`
 `vivid_sdk::Session` owns the authentication transcript, the split full-duplex control dispatcher,
 heartbeat/`PING`/`PONG`, reply correlation, cumulative channel flow, scene transactions, text
-anchors, and authenticated track channels. vvrd consumes it exactly as `vivi` does. vvrd depends on
+anchors, and authenticated track channels. vvrd consumes it exactly as `vyu` does. vvrd depends on
 `vivid_protocol` only for shared types (`registry`, `TrackConfiguration`, `RasterDeltaOperation`,
 `cbor::Value`).
 
@@ -160,7 +160,7 @@ those pane-local coordinates by the pane's position in the composed grid and cli
 (verified in `vvmux/src/session.rs::project_logical_node`) — so the identical code works in a tiled
 or floating pane with no vvrd changes (see [§9](#9-running-inside-vvmux-nested-presenter)). This also
 sidesteps the entire anchor lifecycle (`ANCHOR_READY` waits, cursor coupling, tmux restrictions) that
-`vivi`'s inline-image path uses.
+`vyu`'s inline-image path uses.
 
 Critical compositing fact: Vivid media lives at `TEXT_LAYER_BETWEEN_BACKGROUND_AND_GLYPH` — the
 **only** legal layer — so **terminal glyphs draw on top of media** (confirmed in the spec §7.7 and
@@ -274,7 +274,7 @@ matrix collapses to two checks (§6): the presenter must select `terminal-surfac
 `observability-v1` is used only when accepted. Per-track capabilities (raster delta, zstd) are probed
 with `PROBE_TRACK_CONFIG` and fall back to a plainer track configuration on rejection. If the
 terminal is not Vivido (no `VIVID_ENDPOINT_CONTROL`), vvrd exits with a clear message, or runs in
-`--dry-run`/`--trace` for development, just like `vivi`.
+`--dry-run`/`--trace` for development, just like `vyu`.
 
 ### D8 — Deterministic, bounded teardown
 Because a placed node persists in the presenter independent of PTY text, exit/panic paths **must**
@@ -371,7 +371,7 @@ Modeled on kitpdf, with the Kitty layer swapped for a Vivid presenter layer.
 | `vivid_thread.rs` | Owns `Session` + presenter; `PresentCmd`/`PresentEvent` loop; signal servicing; frame coalescing | — |
 | `fake_presenter.rs` | Test-only Vivid 1.5 presenter: real auth transcript, framing, and channel handshake | test support |
 | `terminal.rs` | Raw mode / alt screen / cursor / mouse guard; status bar; TOC/metadata/links/help/loading text draw | port of kitpdf `terminal.rs` |
-| `geometry.rs` | Terminal grid ↔ pixel geometry; drawable area; reconcile local size vs the presenter's terminal target descriptor | merge of kitpdf `terminal.rs` sizing + `vivi` `terminal_geometry.rs` |
+| `geometry.rs` | Terminal grid ↔ pixel geometry; drawable area; reconcile local size vs the presenter's terminal target descriptor | merge of kitpdf `terminal.rs` sizing + `vyu` `terminal_geometry.rs` |
 | `state.rs` | Per-file persisted state (page, rotation, invert, crop, tint, EPUB em) in XDG cache | port of kitpdf `state.rs` (verbatim) |
 | `export.rs` | Page → PNG export paths & writing | port of kitpdf `export.rs` (verbatim) |
 | `error.rs`, `perf.rs` | Error types, perf logging | port (verbatim) |
@@ -383,7 +383,7 @@ Deleted vs kitpdf: `kitty.rs` (and its SHM/tmux/response-parsing machinery). Tok
 
 ## 6. Vivid profile set
 
-Mirrors `vivi`'s producer config (`vivi/src/client.rs::producer_config`), pruned to what a reader
+Mirrors `vyu`'s producer config (`vyu/src/client.rs::producer_config`), pruned to what a reader
 needs. Profile lists must be sorted, unique, and prerequisite-closed; `ProducerConfig::validate`
 rejects anything else, including a 1.1 feature name repackaged as a profile.
 
@@ -527,7 +527,7 @@ descriptor; both re-arm a full frame so the recovered generation starts with a c
 
 ## 9. Running inside vvmux (nested presenter)
 
-vvrd **must** run inside `vvmux`, including a **floating pane** (where `vivi` already works). This is
+vvrd **must** run inside `vvmux`, including a **floating pane** (where `vyu` already works). This is
 a first-class target, not an afterthought. The good news from auditing `vvmux/src` is that the
 framebuffer + single-node model (D3/D4) is exactly the shape `vvmux` handles best.
 
@@ -580,7 +580,7 @@ should design around:
 - **Alt screen & status row.** `vvmux-terminal` owns a primary/alternate screen per pane, so vvrd's
   alt-screen + last-row status bar live entirely within the pane (panes are clamped to ≥2 rows /
   ≥4 cols, so always leave room for the status row and degrade gracefully in a tiny pane).
-- **Anchors vs grid-cell.** `vivi` uses text anchors, which `vvmux` resolves server-side; vvrd's
+- **Anchors vs grid-cell.** `vyu` uses text anchors, which `vvmux` resolves server-side; vvrd's
   grid-cell path is equally first-class (both become pane-local before projection). No anchor needed.
 
 **Net:** vvrd requires no `vvmux`-specific branch. The only discipline is (a) always use pane-local
@@ -643,7 +643,7 @@ core design; §Verification calls out explicit tiled/floating-pane test cases.
 
 ## 12. Non-goals / deferred
 
-- Audio/video playback (vvrd is a document reader; that is `vivi`/`veston` territory).
+- Audio/video playback (vvrd is a document reader; that is `vyu`/`veston` territory).
 - tmux/screen inline-anchor mode (full-screen grid-cell placement needs no anchors).
 - The Phase-7 per-page-source bandwidth optimization is optional; the framebuffer model is complete
   and correct on its own.
